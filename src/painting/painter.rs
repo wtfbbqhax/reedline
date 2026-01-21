@@ -1,7 +1,7 @@
 use crate::{CursorConfig, PromptEditMode, PromptViMode};
 
 use {
-    super::utils::{coerce_crlf, line_width},
+    super::utils::{coerce_crlf, estimate_required_lines, line_width},
     crate::{
         menu::{Menu, ReedlineMenu},
         painting::PromptLines,
@@ -16,8 +16,6 @@ use {
     std::io::{Result, Write},
     std::ops::RangeInclusive,
 };
-#[cfg(feature = "external_printer")]
-use {crate::LineBuffer, crossterm::cursor::MoveUp};
 
 // Returns a string that skips N number of lines with the next offset of lines
 // An offset of 0 would return only one line after skipping the required lines
@@ -98,6 +96,7 @@ pub struct Painter {
     large_buffer: bool,
     just_resized: bool,
     after_cursor_lines: Option<String>,
+    skip_reset_check: bool,
 }
 
 impl Painter {
@@ -111,6 +110,7 @@ impl Painter {
             large_buffer: false,
             just_resized: false,
             after_cursor_lines: None,
+            skip_reset_check: false,
         }
     }
 
@@ -238,12 +238,18 @@ impl Painter {
         self.large_buffer = required_lines >= screen_height;
 
         // This might not be terribly performant. Testing it out
-        let is_reset = || match cursor::position() {
+        let skip_reset_check = std::mem::take(&mut self.skip_reset_check);
+        let is_reset = || {
+            if skip_reset_check {
+                return false;
+            }
+            match cursor::position() {
             // when output something without newline, the cursor position is at current line.
             // but the prompt_start_row is next line.
             // in this case we don't want to reset, need to `add 1` to handle for such case.
             Ok(position) => position.1 + 1 < self.prompt_start_row,
             Err(_) => false,
+        }
         };
 
         // Moving the start position of the cursor based on the size of the required lines
@@ -584,48 +590,37 @@ impl Painter {
     pub(crate) fn print_external_message(
         &mut self,
         messages: Vec<String>,
-        line_buffer: &LineBuffer,
-        prompt: &dyn Prompt,
+        _prompt: &dyn Prompt,
     ) -> Result<()> {
-        // adding 3 seems to be right for first line-wrap
-        let prompt_len = prompt.render_prompt_right().len() + 3;
-        let mut buffer_num_lines = 0_u16;
-        for (i, line) in line_buffer.get_buffer().lines().enumerate() {
-            let screen_lines = match i {
-                0 => {
-                    // the first line has to deal with the prompt
-                    let first_line_len = line.len() + prompt_len;
-                    // at least, it is one line
-                    ((first_line_len as u16) / (self.screen_width())) + 1
-                }
-                _ => {
-                    // the n-th line, no prompt, at least, it is one line
-                    ((line.len() as u16) / self.screen_width()) + 1
-                }
-            };
-            // count up screen-lines
-            buffer_num_lines = buffer_num_lines.saturating_add(screen_lines);
-        }
-        // move upward to start print if the line-buffer is more than one screen-line
-        if buffer_num_lines > 1 {
-            self.stdout.queue(MoveUp(buffer_num_lines - 1))?;
-        }
-        let erase_line = format!("\r{}\r", " ".repeat(self.screen_width().into()));
+        let screen_width = self.screen_width();
+        let height = self.screen_height();
+        let erase_line = format!("\r{}\r", " ".repeat(screen_width.into()));
+
+        // Print from the prompt start to avoid miscalculating cursor moves.
+        self.stdout.queue(MoveTo(0, self.prompt_start_row))?;
+
         for line in messages {
+            let line = coerce_crlf(&line);
             self.stdout.queue(Print(&erase_line))?;
             // Note: we don't use `print_line` here because we don't want to
             // flush right now. The subsequent repaint of the prompt will cause
             // immediate flush anyways. And if we flush here, every external
             // print causes visible flicker.
-            self.stdout.queue(Print(line))?.queue(Print("\r\n"))?;
-            let new_start = self.prompt_start_row.saturating_add(1);
-            let height = self.screen_height();
+            self.stdout.queue(Print(&line))?.queue(Print("\r\n"))?;
+
+            let mut message_lines = estimate_required_lines(&line, screen_width) as u16;
+            if line.ends_with('\n') {
+                message_lines = message_lines.saturating_add(1);
+            }
+
+            let new_start = self.prompt_start_row.saturating_add(message_lines);
             if new_start >= height {
-                self.prompt_start_row = height - 1;
+                self.prompt_start_row = height.saturating_sub(1);
             } else {
                 self.prompt_start_row = new_start;
             }
         }
+        self.skip_reset_check = true;
         Ok(())
     }
 
